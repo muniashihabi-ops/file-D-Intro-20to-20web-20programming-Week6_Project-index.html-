@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Finland population & vital stats</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <script src="https://unpkg.com/frappe-charts@latest/dist/frappe-charts.min.umd.js"></script>
+  <style>
+    :root { --btn-bd:#ccc; }
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;margin:22px;line-height:1.35}
+    h1{margin:0 0 .25rem}
+    h2{margin:.75rem 0}
+    .row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin:.5rem 0}
+    label{margin-right:.25rem}
+    input[type="text"]{padding:.4rem .6rem}
+    button, a.button{
+      padding:.45rem .7rem;border:1px solid var(--btn-bd);background:#fff;color:inherit;
+      text-decoration:none;border-radius:6px;cursor:pointer
+    }
+    .muted{color:#666}
+    .chart-wrap{max-width:1200px;margin-top:.25rem}
+    hr{margin:1.25rem 0;border:0;border-top:1px solid #eee}
+  </style>
+</head>
+<body id="top">
+  <h1>Example charts:</h1>
+
+  <!-- PAGE 1 -->
+  <h2>index.html:</h2>
+  <div class="row">
+    <label for="input-area">Enter municipality</label>
+    <input id="input-area" type="text" placeholder="whole country" value="whole country" />
+    <button id="submit-data">Submit</button>
+  </div>
+
+  <div class="muted">Population growth in <span id="pop-area-label">whole country</span></div>
+  <div id="chart-pop" class="chart-wrap"></div>
+
+  <div class="row" style="margin-top:.6rem">
+    <button id="add-data">View estimative data</button>
+    <a class="button" href="#newchart">View birth and death charts</a>
+  </div>
+
+  <hr />
+
+  <!-- PAGE 2 -->
+  <h2 id="newchart">newchart.html:</h2>
+  <div class="muted">Births and deaths in <span id="bd-area-label">whole country</span></div>
+  <div id="chart-bd" class="chart-wrap"></div>
+
+  <p style="margin-top:.6rem">
+    <a class="button" href="#top">Go back</a>
+  </p>
+
+  <script>
+  (function () {
+    const API = "https://statfin.stat.fi/PxWeb/api/v1/en/StatFin/synt/statfin_synt_pxt_12dy.px";
+    const YEARS = Array.from({length:22}, (_,i)=>String(2000+i)); // 2000..2021
+    const normalize = s => (s||"").trim().toLowerCase();
+
+    // Persist selection for both charts
+    const store = {
+      get(){ return {code: localStorage.getItem("areaCode") || "SSS",
+                     name: localStorage.getItem("areaName") || "whole country"}; },
+      set(c,n){ localStorage.setItem("areaCode",c); localStorage.setItem("areaName",n); }
+    };
+
+    // Build POST body
+    const makeBody = (areaCode, measureCode) => ({
+      query: [
+        { code:"Vuosi", selection:{ filter:"item", values:YEARS } },
+        { code:"Alue",  selection:{ filter:"item", values:[areaCode] } },
+        { code:"Tiedot",selection:{ filter:"item", values:[measureCode] } } // vaesto, vm01, vm11
+      ],
+      response:{ format:"json-stat2" }
+    });
+
+    async function postValues(areaCode, measureCode){
+      const res = await fetch(API, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(makeBody(areaCode, measureCode))
+      });
+      if(!res.ok) throw new Error("API error "+res.status);
+      const data = await res.json();
+      return data.value;
+    }
+
+    // Map human names -> area codes
+    async function buildAreaMap(){
+      const res = await fetch(API);
+      const meta = await res.json();
+      const alue = meta.variables.find(v=>v.code==="Alue") || meta.variables[1];
+      const map = new Map();
+      alue.valueTexts.forEach((name,i)=>map.set(normalize(name), alue.values[i]));
+      map.set(normalize("whole country"), "SSS"); // convenience alias
+      return map;
+    }
+    const areaMapPromise = buildAreaMap();
+
+    // ---- Charts ----
+    let popChart, bdChart;
+
+    async function drawPopulation(areaCode, areaName){
+      const values = await postValues(areaCode, "vaesto");
+      document.getElementById("pop-area-label").textContent = areaName;
+
+      const data = { labels: YEARS, datasets: [{ name:"Population", values }] };
+
+      if(!popChart){
+        popChart = new frappe.Chart("#chart-pop", {
+          title: "Population growth",
+          type: "line",
+          height: 450,
+          data,
+          colors: ["#eb5146"],
+          lineOptions: { dotSize: 3, regionFill: 0 },
+          axisOptions: { xIsSeries: 1 }
+        });
+      } else {
+        popChart.update(data);
+      }
+    }
+
+    async function drawBirthDeath(areaCode, areaName){
+      const [births, deaths] = await Promise.all([
+        postValues(areaCode, "vm01"), // births
+        postValues(areaCode, "vm11")  // deaths
+      ]);
+      document.getElementById("bd-area-label").textContent = areaName;
+
+      const data = {
+        labels: YEARS,
+        datasets: [
+          { name: "Births", values: births },   // blue
+          { name: "Deaths", values: deaths }    // dark gray
+        ]
+      };
+
+      if(!bdChart){
+        bdChart = new frappe.Chart("#chart-bd", {
+          title: "Births and deaths in whole country",
+          type: "bar",
+          height: 450,
+          data,
+          colors: ["#63d0ff", "#363636"],
+          barOptions: { stacked: 0, spaceRatio: 0.2 },  // tidy side-by-side bars
+          axisOptions: { xIsSeries: 1 }
+        });
+      } else {
+        bdChart.update(data);
+      }
+    }
+
+    // Update both charts for a typed municipality (case-insensitive)
+    async function updateAllFor(inputName){
+      const map = await areaMapPromise;
+      const code = map.get(normalize(inputName)) || "SSS";
+      const name = inputName || (code==="SSS" ? "whole country" : inputName);
+      store.set(code, name);
+      await Promise.all([drawPopulation(code, name), drawBirthDeath(code, name)]);
+    }
+
+    // Controls
+    document.getElementById("submit-data").addEventListener("click", () => {
+      const q = document.getElementById("input-area").value || "whole country";
+      updateAllFor(q).catch(e => { alert("Failed to fetch data."); console.error(e); });
+    });
+
+    // “View estimative data” → add one predicted point to population chart
+    document.getElementById("add-data").addEventListener("click", () => {
+      if(!popChart) return;
+      const vals = popChart.data.datasets[0].values.map(Number);
+      if(vals.length<2) return;
+      const deltas = [];
+      for(let i=1;i<vals.length;i++) deltas.push(vals[i]-vals[i-1]);
+      const mean = deltas.reduce((a,b)=>a+b,0)/deltas.length;
+      const next = Math.round(vals.at(-1) + mean);
+      const labels = popChart.data.labels.concat(String(+popChart.data.labels.at(-1) + 1));
+      popChart.update({ labels, datasets:[{ name:"Population", values: vals.concat(next) }] });
+    });
+
+    // Initial load: whole country
+    (async () => {
+      const sel = store.get();
+      document.getElementById("input-area").value = sel.name;
+      await Promise.all([drawPopulation(sel.code, sel.name), drawBirthDeath(sel.code, sel.name)]);
+    })();
+  })();
+  </script>
+</body>
+</html>
